@@ -170,7 +170,8 @@ function createHttp(cfg) {
     }
   };
 
-  const request = async (path, init = {}) => {
+  // `retried`: this call already failed once with 401 and was renewed (see below).
+  const request = async (path, init = {}, retried = false) => {
     const url = buildUrl(path, init.query);
     const currentToken = typeof window !== "undefined" ? (localStorage.getItem(storageKey) ?? token) : token;
     let res;
@@ -217,6 +218,20 @@ function createHttp(cfg) {
       // Only an expired session (a token was sent) on a non-auth call redirects:
       // anonymous visitors stay put, and auth/* errors (wrong password, …) reach the caller.
       const isAuthCall = /(^|\/)auth\//.test(path);
+
+      // An access token lasts 7 days. Before signing the user out, renew the
+      // session once with the stored refresh token and retry this call (all
+      // calls failing at once share one renewal). Sign-in, refresh and logout
+      // answers are never retried: their 401 is the answer.
+      const renewable = !isAuthCall || /(^|\/)auth\/(me|update-profile)$/.test(path);
+      if (currentToken && !retried && renewable && cfg._session?.renew) {
+        let renewed = false;
+        try {
+          renewed = await cfg._session.renew(currentToken);
+        } catch { }
+        if (renewed) return request(path, init, true);
+      }
+
       if (typeof window !== "undefined" && currentToken && !isAuthCall) {
         try {
           localStorage.removeItem(storageKey);
@@ -1233,8 +1248,9 @@ function createRbac(http) {
 // =============================================================
 // Root createClient
 // =============================================================
-// v2.0: renew an expired session with the stored refresh token (single use;
-// the server answers a new pair). false when there is none or it is refused.
+// Renew an expired session with the stored refresh token (the server answers
+// a new access token and a new refresh token). false when there is none or it
+// is refused.
 async function refreshAppSession(http) {
   let refreshToken = null;
   try {
@@ -1252,7 +1268,48 @@ async function refreshAppSession(http) {
   if (!data?.token) return false;
   http.setToken(data.token, true);
   if (data.refreshToken) localStorage.setItem('refresh_token', data.refreshToken);
+  // Same event as the app's own refreshSession(): code holding the old token
+  // (e.g. AIFlow clients) picks up the new one.
+  try {
+    window.dispatchEvent(
+      new CustomEvent('vibex:session-refreshed', { detail: { token: data.token } })
+    );
+  } catch {
+    // no window (SSR)
+  }
   return true;
+}
+
+// One session renewal at a time for the whole page: every call that fails with
+// 401 at once waits for the same refresh, then retries.
+let sessionRenewal = null;
+
+function readStoredToken() {
+  try {
+    return localStorage.getItem('access_token');
+  } catch {
+    return null;
+  }
+}
+
+// `renew(failedToken)` → true when the session is valid again (retry the call).
+function createSessionRenewer(http) {
+  return async (failedToken) => {
+    // Another call or tab renewed it already: retry with that token.
+    const before = readStoredToken();
+    if (before && before !== failedToken) return true;
+    if (!sessionRenewal) {
+      sessionRenewal = refreshAppSession(http)
+        .catch(() => false)
+        .finally(() => {
+          sessionRenewal = null;
+        });
+    }
+    if (await sessionRenewal) return true;
+    // This tab's renewal lost a race with another tab's: use the token it stored.
+    const after = readStoredToken();
+    return Boolean(after && after !== failedToken);
+  };
 }
 
 // ================== app backend (v2.0 Fullstack apps) ==================
@@ -1430,11 +1487,16 @@ function createApi(cfg, refreshSession) {
 export function createClient(config) {
   if (!config?.serverUrl) throw new Error("serverUrl is required");
 
-  const http = createHttp(config);
+  // Shared by the clients that carry the app user's token: a 401 there renews
+  // the session once (refresh token) and retries before signing out.
+  const session = {};
+  const http = createHttp({ ...config, _session: session });
   const httpFunctions = createHttp({
     ...config,
     serverUrl: config.serverUrl.replace(/\/entities\/?$/, ""),
+    _session: session,
   });
+  session.renew = createSessionRenewer(http);
 
   let authServerUrl = config.serverUrl;
   if (authServerUrl.includes('/entities')) {
