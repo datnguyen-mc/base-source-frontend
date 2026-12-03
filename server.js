@@ -1,3 +1,4 @@
+import { AsyncLocalStorage } from 'node:async_hooks';
 import fs from 'node:fs/promises';
 import http from 'node:http';
 import path from 'node:path';
@@ -292,6 +293,36 @@ const sendPage = (res, page, cacheState) =>
 // stylesheet fails on, and which costs a render each time). Pages like /assets/btc still render.
 const MISSING_FILE = /^\/@(?:vite|id|fs|react-refresh)\b|^\/assets\/.+\.[a-z0-9]+$|\.(?:ico|png|jpe?g|gif|webp|avif|bmp|svg|css|map|woff2?|ttf|otf|eot|mp3|mp4|webm|ogg|wav|wasm)$/i;
 
+// SSR in the visitor's language: navigator.language(s) = cookie `lang` (picked in the app) + Accept-Language.
+// Skipped when the language is in the URL (/en/…); on any error the page renders as before.
+const requestNavigator = new AsyncLocalStorage();
+let nodeNavigator = globalThis?.navigator;
+try {
+  Object.defineProperty(globalThis, 'navigator', {
+    configurable: true,
+    enumerable: true,
+    get: () => requestNavigator?.getStore?.() ?? nodeNavigator,
+    set: (value) => (nodeNavigator = value),
+  });
+} catch {
+  /* navigator cannot be replaced: pages render as before */
+}
+app.use(async (req, res, next) => {
+  let store;
+  try {
+    if (!(await loadEntry?.()?.catch?.(() => null))?.languagesInUrl) {
+      res?.vary?.('Accept-Language')?.vary?.('Cookie');
+      const picked = String(req?.get?.('cookie') ?? '').match(/(?:^|;\s*)lang=([^;]*)/)?.[1];
+      const accepted = String(req?.get?.('accept-language') ?? '').split(',').map((part) => part?.split(';')?.[0]?.trim());
+      const languages = [picked, ...accepted].filter((tag) => /^[a-z]{1,8}(-[a-z0-9]{1,8})*$/i.test(tag ?? '')).slice(0, 5);
+      if (languages?.length) store = { userAgent: nodeNavigator?.userAgent, language: languages[0], languages };
+    }
+  } catch {
+    store = undefined;
+  }
+  return store ? requestNavigator.run(store, next) : next();
+});
+
 app.use(async (req, res, next) => {
   if (req.method !== 'GET' && req.method !== 'HEAD') return next();
   const started = performance.now();
@@ -299,7 +330,9 @@ app.use(async (req, res, next) => {
     res.status(404).type('text/plain').send('Not found');
     return logPage(req, 404, 'not found (file)', started);
   }
-  const key = `${originOf(req)}${req.originalUrl}`;
+  // One cached copy per language list.
+  const languages = requestNavigator?.getStore?.()?.languages;
+  const key = `${originOf(req)}${req.originalUrl}${languages?.length ? `#${languages.join?.(',')}` : ''}`;
   try {
     const hit = cacheTtl ? pageCache.get(key) : null;
     if (hit && hit.staleUntil > Date.now()) {

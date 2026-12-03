@@ -163,3 +163,5 @@ export const renderStaticSitemap = ({ fallbackUrl } = {}) => {
 const indexLanguage = () => defaultLanguage || routeDefault;
 export const renderIndexHead = () => renderHead({}, siteIn(site, indexLanguage()), siteUrlOf(''), undefined);
 export const siteLang = () => siteIn(site, indexLanguage()).lang || 'en';
+// Language in the URL (`languages` / `site.langs`): server.js ignores the browser's language.
+export const languagesInUrl = Boolean(defaultLanguage || routeLanguages?.length);
