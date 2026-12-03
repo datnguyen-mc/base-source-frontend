@@ -208,6 +208,8 @@ const renderPage = async (req, onStart) => {
     const entry = await loadEntry();
     const page = await entry.render(url, {
       fallbackUrl: originOf(req),
+      // The visitor's languages, for the head of a page whose URL has no language.
+      languages: requestNavigator?.getStore?.()?.languages,
       onHead: onStart && (({ status, head, lang }) => onStart({ status, html: entry.injectPage(template, { head, lang }) })),
     });
     if (page.redirect) return page;
@@ -310,12 +312,16 @@ try {
 app.use(async (req, res, next) => {
   let store;
   try {
-    if (!(await loadEntry?.()?.catch?.(() => null))?.languagesInUrl) {
+    const entry = await loadEntry?.()?.catch?.(() => null);
+    if (!entry?.languagesInUrl) {
       res?.vary?.('Accept-Language')?.vary?.('Cookie');
       const picked = String(req?.get?.('cookie') ?? '').match(/(?:^|;\s*)lang=([^;]*)/)?.[1];
       const accepted = String(req?.get?.('accept-language') ?? '').split(',').map((part) => part?.split(';')?.[0]?.trim());
-      const languages = [picked, ...accepted].filter((tag) => /^[a-z]{1,8}(-[a-z0-9]{1,8})*$/i.test(tag ?? '')).slice(0, 5);
-      if (languages?.length) store = { userAgent: nodeNavigator?.userAgent, language: languages[0], languages };
+      const valid = (tag) => /^[a-z]{1,8}(-[a-z0-9]{1,8})*$/i.test(tag ?? '');
+      let languages = [picked, ...accepted].filter(valid).slice(0, 5);
+      // No language given (most crawlers) on a site shown in the visitor's: the site's own.
+      if (!languages.length && entry?.byVisitorLanguage) languages = [entry.siteLang?.()].filter(valid);
+      if (languages.length) store = { userAgent: nodeNavigator?.userAgent, language: languages[0], languages };
     }
   } catch {
     store = undefined;

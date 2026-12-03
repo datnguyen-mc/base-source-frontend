@@ -360,6 +360,49 @@ the browser on a client-side navigation. One that only changes React state or `l
 the URL staying the same, leaves the head in the URL's language — and search engines only ever
 see that one.
 
+### One URL, the visitor's language (`site.locales`, no language in the URL)
+
+A site whose URLs carry no language — neither `languages` nor `site.langs`, nor a route of
+`src/seo.routes.js` with `:lang` — but whose `site.locales` has languages besides `site.lang` is
+shown in the visitor's: the one picked in the app (cookie `lang`), else the browser's
+(`Accept-Language`), else `site.lang`. Those keys are the languages the site has: `zh-CN` and
+`zh` match `zh`, `ko-KR` matches `kr` as well as `ko`, a language it does not have (`fr`) gets
+`site.lang`. Wherever the URL has the language, the URL's wins: the cookie and the browser's
+language change nothing there. On the server (`server.js`) that language sets `<html lang>`, the
+`site.locales` entry, the route values given per language — keyed as in `site.locales` — and
+`navigator.language(s)` for the app's own code; in the browser the head is rendered the same way.
+Crawlers send no `Accept-Language`: they get `site.lang`.
+
+```js
+// src/seo.config.js
+site: {
+  name: '이끼상점',
+  lang: 'ko',
+  locales: {
+    en: { name: 'Ikki Store', description: 'Refill stations and zero-waste essentials.' },
+    vi: { name: 'Ikki Store', description: 'Trạm nạp lại và đồ dùng không rác thải.' },
+  },
+},
+
+// src/seo.routes.js — a value per language, the one left out getting site.lang's
+{ path: '/', title: { ko: '제로웨이스트 생활', en: 'Zero-waste living', vi: 'Sống không rác thải' } },
+```
+
+The app renders in the same language when it reads it the same way, on the server and in the
+browser alike — or the page shows the server's language first and switches once hydrated:
+
+```js
+// The app's language: cookie `lang` (its switcher writes it), then the browser's.
+const pick = () => {
+  const picked = typeof document !== 'undefined' && document.cookie.match(/(?:^|;\s*)lang=([^;]*)/)?.[1];
+  const tags = [picked, ...(globalThis.navigator?.languages ?? [])];
+  return tags.map((tag) => String(tag || '').toLowerCase().split('-')[0]).find((code) => SUPPORTED.includes(code)) ?? DEFAULT;
+};
+// useSyncExternalStore(subscribe, getSnapshot, () => pick()) — the server snapshot is pick() too,
+// never a fixed default and never a value cached across requests (one server serves every visitor).
+// The switcher: document.cookie = `lang=${code}; path=/; max-age=31536000; samesite=lax`.
+```
+
 ---
 
 ## SSR — writing pages that render on the server

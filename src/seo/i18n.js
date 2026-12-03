@@ -86,7 +86,7 @@ export const browserBasename = () => {
 // ── Values given per language ────────────────────────────────────────────────────────────────
 const isPlain = (value) => value !== null && typeof value === 'object' && Object.getPrototypeOf(value) === Object.prototype;
 // A language code the config declares, in any of its forms.
-const isLanguageKey = (key) => codes.has(key) || routeLanguages.includes(key);
+const isLanguageKey = (key) => codes.has(key) || routeLanguages.includes(key) || visitorCodes.includes(key);
 const isPerLanguage = (value) => isPlain(value) && Object.keys(value).length > 0 && Object.keys(value).every(isLanguageKey);
 /** The default language the config declares, in any of its forms. */
 const defaultCode = () => defaultLanguage || routeDefault;
@@ -95,7 +95,7 @@ const defaultCode = () => defaultLanguage || routeDefault;
  * it sits (a breadcrumb's name, a field of jsonLd). Any other value as is.
  */
 export const inLanguage = (value, lang) => {
-  const fallback = defaultCode();
+  const fallback = defaultCode() || (byVisitorLanguage ? visitorCodes[0] : undefined);
   if (!fallback) return value;
   if (isPerLanguage(value)) return value[lang] ?? value[fallback] ?? Object.values(value)[0];
   if (Array.isArray(value)) return value.map((entry) => inLanguage(entry, lang));
@@ -121,7 +121,10 @@ const withLocale = (site, keys) => {
  * Without a language list, only its `site.locales` entry is put in: of `lang`, else of `site.lang`.
  */
 export const siteIn = (site, lang) => {
-  if (!defaultCode()) return withLocale(site, [lang || site.lang]);
+  if (!defaultCode()) {
+    const out = withLocale(site, [lang || site.lang]);
+    return visitorCodes.includes(lang) ? { ...out, lang: languageTag(lang) } : out;
+  }
   const language = languageOf(lang);
   // Any declared language resolves `site` per language, whether or not it is a URL prefix.
   if (!language && !routeLanguages.includes(lang)) return site;
@@ -147,6 +150,35 @@ if (routeLanguages.length && languages.length) {
   console.warn('[seo] src/seo.config.js: `languages` and `site.langs` are two ways to do one thing — keep one');
 }
 export const routeDefault = routeLanguages.includes(config.site?.lang) ? config.site.lang : routeLanguages[0];
+
+// ── The visitor's language: sites without languages in the URL ─────────────────────────────────
+// Neither `languages` nor `site.langs`, but `site.locales` has other languages than `site.lang`:
+// each page is in the visitor's — cookie `lang`, else Accept-Language. One URL, every language.
+const localeCodes = isPlain(config.site?.locales) ? Object.keys(config.site.locales) : [];
+const visitorCodes =
+  defaultLanguage || routeDefault
+    ? []
+    : [...new Set([config.site?.lang, ...localeCodes])].filter((code) => typeof code === 'string' && CODE.test(code));
+export const byVisitorLanguage = visitorCodes.length > 1;
+/** The first of `tags` (['en-US', 'ko']) that is one of the site's languages, or undefined. */
+export const visitorLanguage = (tags) => {
+  if (!byVisitorLanguage) return undefined;
+  for (const tag of [].concat(tags || [])) {
+    const want = String(tag || '').toLowerCase();
+    // As written ('zh-CN') or as its tag ('kr' → 'ko'), then the language alone ('en-US' → 'en').
+    const is = (code, wanted) => code.toLowerCase() === wanted || languageTag(code).toLowerCase() === wanted;
+    const hit = visitorCodes.find((code) => is(code, want)) || visitorCodes.find((code) => is(code, want.split('-')[0]));
+    if (hit) return hit;
+  }
+  return undefined;
+};
+/** Cookie `lang` first, then the browser's — as server.js reads a request. */
+export const browserLanguages = () => {
+  if (typeof window === 'undefined') return [];
+  const picked = document.cookie.match(/(?:^|;\s*)lang=([^;]*)/)?.[1];
+  const nav = window.navigator || {};
+  return [picked, ...(nav.languages?.length ? nav.languages : [nav.language])].filter(Boolean);
+};
 /** '/ko/products' → 'ko': the language a path starts with, one of `site.langs` — or undefined. */
 export const routeLanguageOf = (pathname) => {
   const code = pathname.split('/')[1];
