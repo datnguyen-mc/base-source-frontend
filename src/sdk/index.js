@@ -191,6 +191,18 @@ function createHttp(cfg) {
         },
       });
     } catch {
+      // No answer at all (offline, DNS, a dropped connection). An empty
+      // answer from auth/me reads as "signed out" to every caller, which then
+      // cleared a valid session, so that call throws instead (status 0).
+      // Other calls keep answering undefined, as apps expect.
+      if (/(^|\/)auth\/me$/.test(path)) {
+        throw {
+          name: "vibexClientError",
+          message: "Network error",
+          status: 0,
+          code: "NETWORK_ERROR",
+        };
+      }
       return undefined;
     }
 
