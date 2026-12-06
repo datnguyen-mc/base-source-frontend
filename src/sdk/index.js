@@ -191,6 +191,8 @@ function createHttp(cfg) {
         },
       });
     } catch {
+      // No answer at all (offline, DNS, a dropped connection).
+      // vibex.auth.me() turns this into a thrown status 0 (see createAuth).
       return undefined;
     }
 
@@ -228,8 +230,22 @@ function createHttp(cfg) {
         let renewed = false;
         try {
           renewed = await cfg._session.renew(currentToken);
-        } catch { }
-        if (renewed) return request(path, init, true);
+        } catch {
+          renewed = "unreachable";
+        }
+        if (renewed === true) return request(path, init, true);
+        if (renewed === "unreachable") {
+          // The renewal could not reach the server (no answer, a 5xx), which
+          // says nothing about the session. Keep it, and report a temporary
+          // failure (status 0) rather than a 401 that would sign the user out.
+          throw {
+            name: "vibexClientError",
+            message: "Could not renew the session. Check the connection and try again.",
+            status: 0,
+            code: "SESSION_RENEWAL_UNAVAILABLE",
+            data,
+          };
+        }
       }
 
       if (typeof window !== "undefined" && currentToken && !isAuthCall) {
@@ -735,8 +751,22 @@ function createAuth(http, cfg) {
               return res;
             }
 
-            case "me":
-              return http.request("auth/me", { method: "GET" });
+            case "me": {
+              const res = await http.request("auth/me", { method: "GET" });
+              // No answer at all resolves undefined, which callers read as
+              // "signed out" and then cleared a valid session. Throw a
+              // network error (status 0) instead. The SDK's own auth/me reads
+              // (the social-login profile, updateMe) keep resolving undefined.
+              if (res === undefined) {
+                throw {
+                  name: "vibexClientError",
+                  message: "Network error",
+                  status: 0,
+                  code: "NETWORK_ERROR",
+                };
+              }
+              return res;
+            }
 
             case "refresh": {
               let stored = null;
@@ -1249,8 +1279,10 @@ function createRbac(http) {
 // Root createClient
 // =============================================================
 // Renew an expired session with the stored refresh token (the server answers
-// a new access token and a new refresh token). false when there is none or it
-// is refused.
+// a new access token and a new refresh token). true when renewed; false when
+// there is no refresh token or the server refused it (401); 'unreachable' when
+// the server could not be asked (no answer, a 5xx, an answer without a token),
+// which says nothing about the session and must not end it.
 async function refreshAppSession(http) {
   let refreshToken = null;
   try {
@@ -1259,13 +1291,19 @@ async function refreshAppSession(http) {
     return false;
   }
   if (!refreshToken) return false;
-  const res = await http.request('auth/refresh', {
-    method: 'POST',
-    headers: { 'Content-Type': 'application/json', 'x-vibex-refresh': '1' },
-    body: JSON.stringify({ refreshToken }),
-  });
+  let res;
+  try {
+    res = await http.request('auth/refresh', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'x-vibex-refresh': '1' },
+      body: JSON.stringify({ refreshToken }),
+    });
+  } catch (err) {
+    return err?.status === 401 ? false : 'unreachable';
+  }
+  if (res === undefined) return 'unreachable';
   const data = res?.data?.data || res?.data || res;
-  if (!data?.token) return false;
+  if (!data?.token) return 'unreachable';
   http.setToken(data.token, true);
   if (data.refreshToken) localStorage.setItem('refresh_token', data.refreshToken);
   // Same event as the app's own refreshSession(): code holding the old token
@@ -1292,7 +1330,8 @@ function readStoredToken() {
   }
 }
 
-// `renew(failedToken)` → true when the session is valid again (retry the call).
+// `renew(failedToken)` → true when the session is valid again (retry the call),
+// false when it is over, 'unreachable' when the server could not be asked.
 function createSessionRenewer(http) {
   return async (failedToken) => {
     // Another call or tab renewed it already: retry with that token.
@@ -1300,15 +1339,17 @@ function createSessionRenewer(http) {
     if (before && before !== failedToken) return true;
     if (!sessionRenewal) {
       sessionRenewal = refreshAppSession(http)
-        .catch(() => false)
+        .catch(() => 'unreachable')
         .finally(() => {
           sessionRenewal = null;
         });
     }
-    if (await sessionRenewal) return true;
+    const outcome = await sessionRenewal;
+    if (outcome === true) return true;
     // This tab's renewal lost a race with another tab's: use the token it stored.
     const after = readStoredToken();
-    return Boolean(after && after !== failedToken);
+    if (after && after !== failedToken) return true;
+    return outcome;
   };
 }
 
@@ -1450,13 +1491,25 @@ function createApi(cfg, refreshSession) {
         if (!refreshing) {
           refreshing = Promise.resolve()
             .then(refreshSession)
-            .catch(() => false)
+            .catch(() => 'unreachable')
             .finally(() => {
               refreshing = null;
             });
         }
-        if (await refreshing) {
+        const outcome = await refreshing;
+        if (outcome === true) {
           return request(method, path, { body, query, headers, signal, retried: true });
+        }
+        if (outcome === 'unreachable') {
+          // The renewal could not reach the server: keep the session and
+          // report a temporary failure, as the rest of the SDK does.
+          throw apiError({
+            status: 0,
+            code: 'SESSION_RENEWAL_UNAVAILABLE',
+            message: 'Could not renew the session. Check the connection and try again.',
+            method,
+            path,
+          });
         }
       }
       // Another tab may have renewed the session meanwhile (a refresh token
