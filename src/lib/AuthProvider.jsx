@@ -43,6 +43,15 @@ export const AuthProvider = ({ children }) => {
         checkAppState();
     }, []);
 
+    // The boot could not reach the server: check again once the browser is
+    // back online, so the retry screen clears without a click.
+    useEffect(() => {
+        if (authError?.type !== 'auth_unavailable') return undefined;
+        const onOnline = () => checkAppState();
+        window.addEventListener('online', onOnline);
+        return () => window.removeEventListener('online', onOnline);
+    }, [authError?.type]);
+
     const checkAppState = async () => {
         try {
             // Both flags, in this order: clearing the error alone would render
@@ -170,6 +179,14 @@ export const AuthProvider = ({ children }) => {
                 setAuthError({
                     type: 'auth_required',
                     message: 'Authentication required'
+                });
+            } else if (error.status === 0 || error.status === 429 || error.status >= 500) {
+                // No answer, a rate limit or a server error: the stored
+                // session may well be valid. Keep it and let App.jsx offer a
+                // retry; reading this as "signed out" sent members to login.
+                setAuthError({
+                    type: 'auth_unavailable',
+                    message: error.message || 'Could not reach the server'
                 });
             }
         }
