@@ -238,12 +238,13 @@ function createHttp(cfg) {
           // The renewal could not reach the server (no answer, a 5xx), which
           // says nothing about the session. Keep it, and report a temporary
           // failure (status 0) rather than a 401 that would sign the user out.
+          // No `data`: the 401 body ("sign in again") would contradict the
+          // kept session if the app showed it.
           throw {
             name: "vibexClientError",
             message: "Could not renew the session. Check the connection and try again.",
             status: 0,
             code: "SESSION_RENEWAL_UNAVAILABLE",
-            data,
           };
         }
       }
@@ -1501,6 +1502,11 @@ function createApi(cfg, refreshSession) {
           return request(method, path, { body, query, headers, signal, retried: true });
         }
         if (outcome === 'unreachable') {
+          // Another call or tab may have stored a new token meanwhile: use it.
+          const renewedElsewhere = readToken();
+          if (renewedElsewhere && renewedElsewhere !== token) {
+            return request(method, path, { body, query, headers, signal, retried: true });
+          }
           // The renewal could not reach the server: keep the session and
           // report a temporary failure, as the rest of the SDK does.
           throw apiError({
