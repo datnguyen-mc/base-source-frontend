@@ -4,6 +4,7 @@ import { AsyncLocalStorage } from 'node:async_hooks';
 // Before any of the app's modules, which may call DOMPurify as they load (src/seo/server-dom.js).
 import '@/seo/server-dom';
 import {
+  byVisitor,
   config,
   isNoindexPath,
   listPaths,
@@ -71,7 +72,7 @@ const crawlerView = (page, pageSite) => {
  */
 export const render = (url, options) =>
   asLanguage(splitLanguage(new URL(url, 'http://localhost').pathname).lang, () => renderPage(url, options));
-async function renderPage(url, { fallbackUrl, onHead } = {}) {
+async function renderPage(url, { fallbackUrl, onHead, languages } = {}) {
   const siteUrl = siteUrlOf(fallbackUrl);
   const base = siteUrl || 'http://localhost';
   // A page asked for without its language (src/seo.config.js `languages`): /shop → /en/shop.
@@ -95,7 +96,7 @@ async function renderPage(url, { fallbackUrl, onHead } = {}) {
   const started = performance.now();
   const timings = {};
   const noindexPath = isNoindexPath(url, base);
-  const meta = resolvePage(url, base).then((result) => {
+  const meta = resolvePage(url, base, { languages }).then((result) => {
     timings.meta = Math.round(performance.now() - started);
     if (onHead && !noindexPath && !result.page.noindex) {
       onHead({ status: result.status, head: renderHead(result.page, result.site, siteUrl, result.path), lang: result.site.lang });
@@ -163,3 +164,7 @@ export const renderStaticSitemap = ({ fallbackUrl } = {}) => {
 const indexLanguage = () => defaultLanguage || routeDefault;
 export const renderIndexHead = () => renderHead({}, siteIn(site, indexLanguage()), siteUrlOf(''), undefined);
 export const siteLang = () => siteIn(site, indexLanguage()).lang || 'en';
+// Language in the URL (`languages` / `site.langs`): server.js ignores the browser's language.
+export const languagesInUrl = Boolean(defaultLanguage || routeLanguages?.length);
+// For server.js: a site shown in the visitor's language (src/seo/i18n.js).
+export const byVisitorLanguage = byVisitor;
