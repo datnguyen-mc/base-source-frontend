@@ -6,6 +6,8 @@ import { resolveSiteUrl } from '@/seo/head';
 import {
   alternatesFor,
   asLanguage,
+  browserLanguages,
+  byVisitorLanguage,
   defaultLanguage,
   fieldsIn,
   languages,
@@ -15,6 +17,7 @@ import {
   routeLanguageOf,
   siteIn,
   splitLanguage,
+  visitorLanguage,
 } from '@/seo/i18n';
 import indexHtmlSite from '@/seo/index-html';
 // Resolves a URL against the routes in src/seo.routes.js. Shared by the SSR server, build:ssg,
@@ -44,6 +47,8 @@ for (const route of [].concat(routeFile || []).flat()) {
   routeMap.set(route.path, route);
 }
 const routes = [...routeMap.values()];
+// The visitor's language (src/seo/i18n.js) — off when the routes carry the language (':lang').
+export const byVisitor = byVisitorLanguage && !routes.some((route) => /(?:^|\/):lang(?:\/|$)/.test(route.path));
 const routeList = routes.map(({ path }) => ({ path }));
 
 export const normalizePath = (pathname) => (pathname.length > 1 ? pathname.replace(/\/+$/, '') : pathname);
@@ -61,7 +66,7 @@ const runRoute = async (route, ctx) => {
 // A page in its language: values given per language picked, and the paths of this site's pages it
 // names (written without a language) put in the URL's. hreflang alternates come with it.
 const pageIn = (page, lang, urlLang, path) => {
-  if (!defaultLanguage && !routeDefault) return page;
+  if (!defaultLanguage && !routeDefault) return byVisitor ? fieldsIn(page, lang, ['alternates']) : page;
   const out = fieldsIn(page, lang, ['alternates']);
   if (!urlLang) return out;
   const at = (href) => localize(href, urlLang);
@@ -80,14 +85,15 @@ const inEveryLanguage = (paths) => (defaultLanguage ? paths.flatMap((path) => la
 /**
  * → { status, path, page, site }: page is the route's meta (see src/seo.routes.js), site the
  * `site` of src/seo.config.js — both in the page's language on a multi-language site.
+ * `languages`: the visitor's (['en-US', 'ko']) — the request's on the server, else the browser's.
  */
-export async function resolvePage(href, base = DEFAULT_BASE) {
+export async function resolvePage(href, base = DEFAULT_BASE, { languages: visitor = browserLanguages() } = {}) {
   const url = new URL(href, base);
   const path = normalizePath(url.pathname);
   // A path without a language (the admin) reads in the default one.
   const { lang: urlLang, path: routePath } = splitLanguage(path);
   // The URL's language — its prefix, or the route language it starts with — else the default.
-  const lang = urlLang || defaultLanguage || routeLanguageOf(path) || routeDefault;
+  const lang = urlLang || defaultLanguage || routeLanguageOf(path) || routeDefault || (byVisitor ? visitorLanguage(visitor) : undefined);
   const pageSite = siteIn(site, lang);
   // The page's own language (its `lang`, or the URL's) wins: <html lang>, og:locale — and, without
   // a language list, its `site.locales` entry (name, description, image…).

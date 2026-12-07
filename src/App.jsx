@@ -85,7 +85,7 @@ function DocumentHeadSync() {
 }
 
 const AuthenticatedApp = () => {
-  const { isLoadingAuth, isLoadingPublicSettings, authError, isAuthenticated, navigateToLogin, ipBlocked } =
+  const { isLoadingAuth, isLoadingPublicSettings, authError, navigateToLogin, ipBlocked, checkAppState } =
     useAuth();
 
   // HIGHEST PRIORITY — before loading, before authError, before any route.
@@ -110,14 +110,36 @@ const AuthenticatedApp = () => {
   if (authError) {
     if (authError.type === "user_not_registered") {
       return <UserNotRegisteredError />;
-    } else if (authError.type === "auth_required" || !isAuthenticated) {
+    }
+    // Only a refused session signs the user out. Any other failure here
+    // (project info not loaded, a server or network error) keeps the stored
+    // session and offers a retry. Clearing the tokens on those used to turn a
+    // brief outage into a sign-out, and sent visitors of a public app to login.
+    if (authError.type === "auth_required") {
       localStorage.removeItem("access_token");
       localStorage.removeItem("refresh_token");
       navigateToLogin();
       return null;
-    } else {
-      return <>Error</>;
     }
+    // Inline on purpose: an SDK upgrade delivers App.jsx and src/lib/** but
+    // not new files under src/components/.
+    return (
+      <div className="flex flex-col items-center justify-center min-h-screen bg-gradient-to-b from-white to-slate-50 px-4">
+        <div className="max-w-md w-full p-8 bg-white rounded-lg shadow-lg border border-slate-100 text-center">
+          <h1 className="text-2xl font-bold text-slate-900 mb-3">Couldn&apos;t load the app</h1>
+          <p className="text-slate-600 break-words mb-6">
+            Check your connection and try again.
+          </p>
+          <button
+            type="button"
+            onClick={() => checkAppState()}
+            className="inline-flex items-center justify-center rounded-md bg-slate-900 px-5 py-2 text-sm font-medium text-white hover:bg-slate-800"
+          >
+            Try again
+          </button>
+        </div>
+      </div>
+    );
   }
 
   return <Outlet />;

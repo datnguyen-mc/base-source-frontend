@@ -17,7 +17,8 @@
  *   searchUrl    '/search?q={search_term_string}' — the search box in Google results
  *   locales      { en: { name, description, keywords, image }, ko: { … } } — per language, over the
  *                values above; an empty value keeps them. The page's language picks one: its URL's
- *                (`langs`, `languages`), else its own `lang` / route `:lang`, else `lang` above
+ *                (`langs`, `languages`), else its own `lang` / route `:lang`, else `lang` above.
+ *                No language in the URL: the visitor's (cookie `lang`, else Accept-Language) picks it
  * Every other value here is ONE language, the default one — per-language page text belongs in
  * src/seo.routes.js, one entry per language.
  *
