@@ -9,6 +9,7 @@ import { seoPlugin } from "./vite-plugins/seo-plugin.js";
 import { loadingPlugin } from "./vite-plugins/loading-plugin.js";
 import { precompressPlugin } from "./vite-plugins/precompress-plugin.js";
 import { serverBundlePlugin } from "./vite-plugins/server-bundle-plugin.js";
+import { ssrNodeCompatPlugin } from "./vite-plugins/ssr-node-compat-plugin.js";
 
 export default defineConfig(({ mode, isSsrBuild }) => {
   const env = loadEnv(mode, process.cwd(), '');
@@ -24,6 +25,7 @@ export default defineConfig(({ mode, isSsrBuild }) => {
       loadingPlugin(),
       precompressPlugin(),
       serverBundlePlugin(),
+      ssrNodeCompatPlugin(),
       ...(!isProduction
         ? [
           babelTransformPlugin(),
