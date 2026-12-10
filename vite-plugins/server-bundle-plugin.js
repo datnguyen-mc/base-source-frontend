@@ -14,7 +14,12 @@ export function serverBundlePlugin() {
     name: 'vibex-server-bundle',
     apply: 'build',
     config(_config, { isSsrBuild }) {
-      if (isSsrBuild) return { ssr: { noExternal: true } };
+      // canvas is a native addon (a .node binary) that no bundle can carry, and jsdom / pdf.js only
+      // try it (`require('canvas')`). Kept out of the bundle: on the published server (no
+      // node_modules) jsdom's own try/catch leaves Canvas null, as when canvas is not installed.
+      // ssr.external covers an installed canvas (optional dependency of pdfjs-dist, fabric…),
+      // rolldownOptions.external an app without it whose dependencies still require it.
+      if (isSsrBuild) return { ssr: { noExternal: true, external: ['canvas'] }, build: { rolldownOptions: { external: ['canvas'] } } };
     },
     configResolved(config) {
       root = config.root;
