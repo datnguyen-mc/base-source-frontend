@@ -128,6 +128,215 @@ async function redirectToLogin({ reloadIfSamePage = true } = {}) {
   window.location.reload();
 }
 
+// ================== guest tokens ==================
+// The platform's paid features (AI, voice, email, SMS, chat) are billed to the
+// app's owner. For a visitor who is not signed in, the platform can ask for a
+// guest token: proof that a person passed a bot check in this app. The SDK
+// gets one when needed (GET guest/config → bot check → POST guest/token),
+// keeps it for this tab until shortly before it expires, and sends it as
+// `x-app-guest-token` on a visitor's calls.
+const GUEST_TOKEN_HEADER = "x-app-guest-token";
+const GUEST_TOKEN_RETRY_CODES = [
+  "GUEST_TOKEN_REQUIRED",
+  "GUEST_TOKEN_INVALID",
+  "GUEST_TOKEN_EXHAUSTED",
+];
+const GUEST_TOKEN_STORAGE_KEY = "vx_guest_token";
+
+function hasSignedInUser() {
+  try {
+    return !!localStorage.getItem("access_token");
+  } catch {
+    return false;
+  }
+}
+
+function loadScriptOnce(src) {
+  return new Promise((resolve, reject) => {
+    const existing = document.querySelector(`script[src="${src}"]`);
+    if (existing) {
+      if (existing.dataset.vxLoaded === "1") return resolve();
+      existing.addEventListener("load", () => resolve(), { once: true });
+      existing.addEventListener("error", () => reject(new Error("script failed")), { once: true });
+      return;
+    }
+    const el = document.createElement("script");
+    el.src = src;
+    el.async = true;
+    el.defer = true;
+    el.onload = () => {
+      el.dataset.vxLoaded = "1";
+      resolve();
+    };
+    el.onerror = () => reject(new Error("bot check script failed to load"));
+    document.head.appendChild(el);
+  });
+}
+
+// The bot check's answer for this page, or "" when none is configured.
+async function runBotCheck(conf) {
+  if (typeof window === "undefined" || !conf || !conf.siteKey) return "";
+  const action = conf.action || "guest_token";
+  if (conf.provider === "recaptcha_v3") {
+    if (!window.grecaptcha?.execute) {
+      await loadScriptOnce(
+        `https://www.google.com/recaptcha/api.js?render=${encodeURIComponent(conf.siteKey)}`
+      );
+    }
+    await new Promise((resolve) => window.grecaptcha.ready(resolve));
+    return window.grecaptcha.execute(conf.siteKey, { action });
+  }
+  if (conf.provider === "turnstile") {
+    if (!window.turnstile?.render) {
+      await loadScriptOnce("https://challenges.cloudflare.com/turnstile/v0/api.js?render=explicit");
+    }
+    return new Promise((resolve, reject) => {
+      // Invisible unless Cloudflare needs the visitor to click.
+      const holder = document.createElement("div");
+      holder.style.cssText = "position:fixed;right:12px;bottom:12px;z-index:2147483647";
+      document.body.appendChild(holder);
+      let widgetId = null;
+      const finish = (fn) => (value) => {
+        try {
+          if (widgetId !== null) window.turnstile.remove(widgetId);
+        } catch { }
+        holder.remove();
+        fn(value);
+      };
+      widgetId = window.turnstile.render(holder, {
+        sitekey: conf.siteKey,
+        action,
+        appearance: "interaction-only",
+        callback: finish(resolve),
+        "error-callback": finish(() => reject(new Error("bot check failed"))),
+        "timeout-callback": finish(() => reject(new Error("bot check timed out"))),
+      });
+    });
+  }
+  return "";
+}
+
+// `http` must point at `.../v1/<projectKey>` (the functions client).
+function createGuest(http) {
+  let confPromise = null;
+  let current = null; // { token, expiresAt } (seconds)
+  let pending = null;
+
+  const readStored = () => {
+    if (current) return current;
+    try {
+      const raw = sessionStorage.getItem(GUEST_TOKEN_STORAGE_KEY);
+      current = raw ? JSON.parse(raw) : null;
+    } catch {
+      current = null;
+    }
+    return current;
+  };
+  const isFresh = (entry) =>
+    !!entry?.token && Number(entry.expiresAt) - 60 > Math.floor(Date.now() / 1000);
+
+  const loadConfig = () => {
+    if (!confPromise) {
+      confPromise = http
+        .request("guest/config", { method: "GET" })
+        .then((res) => res?.data ?? res)
+        .catch(() => {
+          confPromise = null; // try again next time
+          return null;
+        });
+    }
+    return confPromise;
+  };
+
+  const fetchToken = async () => {
+    const conf = await loadConfig();
+    if (!conf || conf.mode === "off") return null;
+    const botToken = conf.provider && conf.provider !== "none" ? await runBotCheck(conf) : "";
+    const res = await http.request("guest/token", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(botToken ? { botToken } : {}),
+    });
+    const data = res?.data ?? res;
+    if (!data?.token) return null;
+    current = { token: data.token, expiresAt: Number(data.expiresAt) || 0 };
+    try {
+      sessionStorage.setItem(GUEST_TOKEN_STORAGE_KEY, JSON.stringify(current));
+    } catch { }
+    return current.token;
+  };
+
+  /** The token this tab holds, if still valid; never fetches. */
+  const cached = () => {
+    if (typeof window === "undefined" || hasSignedInUser()) return null;
+    const entry = readStored();
+    return isFresh(entry) ? entry.token : null;
+  };
+
+  /**
+   * A guest token for a visitor who is not signed in, fetched when this tab
+   * has none (or `force`: the platform refused the one it had). null when
+   * signed in, when the platform does not use guest tokens, or when none
+   * could be had.
+   */
+  const getToken = async ({ force = false } = {}) => {
+    if (typeof window === "undefined" || hasSignedInUser()) return null;
+    if (!force) {
+      const held = cached();
+      if (held) return held;
+    } else {
+      current = null;
+      try {
+        sessionStorage.removeItem(GUEST_TOKEN_STORAGE_KEY);
+      } catch { }
+    }
+    if (!pending) {
+      pending = fetchToken()
+        .catch((err) => {
+          console.warn("[vibexClient SDK] guest token unavailable:", err?.message || err);
+          return null;
+        })
+        .finally(() => {
+          pending = null;
+        });
+    }
+    return pending;
+  };
+
+  /**
+   * fetch() for code that calls the platform's paid features itself: adds the
+   * guest token for a visitor who is not signed in, and retries once with a
+   * new token when the platform answers 401 with a GUEST_TOKEN_* code.
+   */
+  const guestFetch = async (input, init = {}) => {
+    const send = async (force) => {
+      const token = await getToken({ force });
+      if (!token) return fetch(input, init);
+      const headers = new Headers(init.headers || (input instanceof Request ? input.headers : undefined));
+      headers.set(GUEST_TOKEN_HEADER, token);
+      return fetch(input, { ...init, headers });
+    };
+    const res = await send(false);
+    if (res.status !== 401 || hasSignedInUser()) return res;
+    const code = await res
+      .clone()
+      .json()
+      .then((body) => body?.error_code)
+      .catch(() => null);
+    return GUEST_TOKEN_RETRY_CODES.includes(code) ? send(true) : res;
+  };
+
+  /** Forget the token (e.g. after sign-in). */
+  const clear = () => {
+    current = null;
+    try {
+      sessionStorage.removeItem(GUEST_TOKEN_STORAGE_KEY);
+    } catch { }
+  };
+
+  return { getToken, cached, fetch: guestFetch, clear };
+}
+
 function createHttp(cfg) {
   const fetchImpl = cfg.fetchImpl ?? fetch;
   const storageKey = "access_token";
@@ -174,6 +383,10 @@ function createHttp(cfg) {
   const request = async (path, init = {}, retried = false) => {
     const url = buildUrl(path, init.query);
     const currentToken = typeof window !== "undefined" ? (localStorage.getItem(storageKey) ?? token) : token;
+    // A visitor who is not signed in: the guest token this tab already holds,
+    // if any (see createGuest). Never fetched here — only after the platform
+    // asks for one (the 401 below).
+    const guestToken = !currentToken && cfg._guest?.cached ? cfg._guest.cached() : null;
     let res;
     try {
       res = await fetchImpl(url, {
@@ -188,6 +401,7 @@ function createHttp(cfg) {
           ...(typeof window !== "undefined" ? { "x-timezone-offset": String(-(new Date().getTimezoneOffset())) } : {}),
           // Add X-App-Id header if configured
           ...(cfg.appId ? { "X-App-Id": cfg.appId } : {}),
+          ...(guestToken ? { [GUEST_TOKEN_HEADER]: guestToken } : {}),
         },
       });
     } catch {
@@ -209,6 +423,21 @@ function createHttp(cfg) {
       try {
         data = text ? JSON.parse(text) : undefined;
       } catch { }
+    }
+
+    // A visitor's call the platform wants a (new) guest token for: get one
+    // (bot check included) and retry once. An edge function relays the
+    // module's code with status 400 (the platform turns a function's 401 into
+    // 400), hence both statuses.
+    if (
+      (res.status === 401 || res.status === 400) &&
+      !currentToken &&
+      !retried &&
+      cfg._guest?.getToken &&
+      GUEST_TOKEN_RETRY_CODES.includes(data?.error_code)
+    ) {
+      const fresh = await cfg._guest.getToken({ force: true }).catch(() => null);
+      if (fresh) return request(path, init, true);
     }
 
     // unauthorized → auto redirect
@@ -1549,13 +1778,19 @@ export function createClient(config) {
   // Shared by the clients that carry the app user's token: a 401 there renews
   // the session once (refresh token) and retries before signing out.
   const session = {};
-  const http = createHttp({ ...config, _session: session });
+  // A visitor's guest token (see createGuest), shared the same way.
+  const guestHooks = {};
+  const http = createHttp({ ...config, _session: session, _guest: guestHooks });
   const httpFunctions = createHttp({
     ...config,
     serverUrl: config.serverUrl.replace(/\/entities\/?$/, ""),
     _session: session,
+    _guest: guestHooks,
   });
   session.renew = createSessionRenewer(http);
+  const guest = createGuest(httpFunctions);
+  guestHooks.cached = guest.cached;
+  guestHooks.getToken = guest.getToken;
 
   let authServerUrl = config.serverUrl;
   if (authServerUrl.includes('/entities')) {
@@ -1576,6 +1811,10 @@ export function createClient(config) {
     integrations: createIntegrations(http),
     functions: createFunctions(httpFunctions),
     rbac: createRbac(httpFunctions),
+    // Visitors who are not signed in: `vibex.guest.getToken()` for code that
+    // calls the platform's paid features itself (AIFlow: pass it as the
+    // client's `guestToken`), `vibex.guest.fetch` as a drop-in fetch.
+    guest,
     api: createApi(config, () => refreshAppSession(http)),
     auth: createAuth(http, {
       ...config,
