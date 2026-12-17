@@ -4,6 +4,8 @@ import { default as generate } from '@babel/generator';
 import * as t from '@babel/types';
 import crypto from 'crypto';
 import fs from 'fs';
+import path from 'path';
+import { createRequire } from 'module';
 
 // Simple LRU cache to avoid re-parsing unchanged files
 const transformCache = new Map();
@@ -151,17 +153,44 @@ function isHtmlOrSvgElement(tagName) {
 	return HTML_AND_SVG_ELEMENTS.has(tagName);
 }
 
+// The Tailwind CDN (visual editor) gets the app's tailwind.config so the preview matches the build:
+// its defaults (darkMode 'media', its own theme, a second preflight) make them differ.
+const CDN_KEYS = ['darkMode', 'prefix', 'important', 'separator', 'theme', 'future', 'experimental'];
+const CONFIG_FILES = ['tailwind.config.js', 'tailwind.config.cjs', 'tailwind.config.mjs', 'tailwind.config.ts'];
+function cdnTailwindConfig(root) {
+	const out = { darkMode: 'class', corePlugins: { preflight: false } };
+	const configPath = CONFIG_FILES.map((name) => path.join(root, name)).find((file) => fs.existsSync(file));
+	if (!configPath) return out;
+	try {
+		const require = createRequire(configPath);
+		delete require.cache[configPath]; // reload on each page, so config edits apply without a restart
+		const loadConfig = require('tailwindcss/loadConfig');
+		const config = (loadConfig.default || loadConfig)(configPath);
+		for (const key of CDN_KEYS) if (config[key] !== undefined) out[key] = config[key];
+	} catch (err) {
+		console.warn('[visual-edit-transform] tailwind.config not passed to the CDN:', err?.message || err);
+	}
+	return out;
+}
+// Functions are dropped; "<" is escaped so no value can close the <script>.
+const toScriptJson = (value) =>
+	JSON.stringify(value, (_key, v) => (typeof v === 'function' ? undefined : v)).replace(/</g, '\\u003c');
+
 export function babelTransformPlugin() {
+	let root = process.cwd();
 	return {
 		name: 'visual-edit-transform',
 		enforce: 'pre',
 		order: 'pre',
+		configResolved(config) {
+			root = config.root;
+		},
 		// Inject Tailwind CDN for visual editing capabilities
 		transformIndexHtml(html) {
 			// Inject the Tailwind CSS CDN script right before the closing </body> tag: in <head> it holds
 			// the first paint (the loading spinner) until it has downloaded. It still runs before the
 			// app's module scripts, which wait for the whole page to be parsed.
-			const tailwindScript = `    <!-- Tailwind CSS CDN for visual editing -->\n    <script src="https://cdn.tailwindcss.com"></script>\n`;
+			const tailwindScript = `    <!-- Tailwind CSS CDN for visual editing -->\n    <script src="https://cdn.tailwindcss.com"></script>\n    <script>tailwind.config = ${toScriptJson(cdnTailwindConfig(root))};</script>\n`;
 			return html.replace('</body>', tailwindScript + '</body>');
 		},
 		transform(code, id) {
