@@ -160,6 +160,8 @@ function parseModelId(id) {
     lower.startsWith("veo")
   )
     provider = "Google";
+  else if (lower.startsWith("happywan") || lower.startsWith("wan"))
+    provider = "Alibaba";
   else if (lower.startsWith("magi")) provider = "Sand AI";
 
   const label = (id || "")
