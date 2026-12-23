@@ -40,8 +40,9 @@ import { cn } from "@/lib/coreUtils";
 /**
  * AIFlow Settings (admin)
  * -----------------------
- * Lets the app's ADMIN edit each AIFlow module's system prompt and per-feature
- * default model at runtime via the AIFlow SDK admin API (@devvibex/aiflow).
+ * Lets the app's ADMIN edit each AIFlow module's system prompt, per-feature
+ * default model and (chat) reasoning level at runtime via the AIFlow SDK admin
+ * API (@devvibex/aiflow).
  *
  * The AIFlow client(s) live in the generated `src/lib/aiflow.js`, which is NOT
  * present in this base scaffold — it is emitted per app by the generation
@@ -52,9 +53,11 @@ import { cn } from "@/lib/coreUtils";
  *   client.setAdminToken(token: string | null)
  *   client.admin.listModules() -> { modules: [{ appId, moduleId, feature,
  *       useCase, useCaseName, title, systemPrompt,
- *       defaults: { [feature]: modelId }, models: string[] }] }
- *   client.admin.updateConfig({ moduleId?, systemPrompt?, defaults? })
+ *       defaults: { [feature]: modelId }, models: string[], runningModel,
+ *       reasoningEffort?, reasoningEfforts?: { [modelId]: { levels, default } } }] }
+ *   client.admin.updateConfig({ moduleId?, systemPrompt?, defaults?, reasoningEffort? })
  *       -> { module: { ...same shape... } }
+ *   The two `reasoning*` fields come with chat modules only.
  */
 
 // The generated app stores its auth token here and sends it as `Bearer`.
@@ -72,6 +75,28 @@ const FEATURE_META = {
   sfx: { icon: AudioLines, label: "SFX", tint: "text-emerald-600 dark:text-emerald-400", soft: "bg-emerald-500/10" },
   translate: { icon: Languages, label: "Translate", tint: "text-cyan-600 dark:text-cyan-400", soft: "bg-cyan-500/10" },
 };
+
+// How long a chat model thinks before it answers. A module without a level of
+// its own runs the default one, shown as the first option.
+const REASONING_LABELS = {
+  none: "None",
+  minimal: "Minimal",
+  low: "Low",
+  medium: "Medium",
+  high: "High",
+  xhigh: "Extra high",
+  max: "Max",
+};
+const REASONING_DEFAULT = "default";
+
+function reasoningLabel(level) {
+  return REASONING_LABELS[level] || level;
+}
+
+/** `{ levels, default }` of `model`, or undefined where there is none to set. */
+function reasoningOf(module, model) {
+  return module?.reasoningEfforts?.[model || module?.runningModel];
+}
 
 function featureMeta(feature) {
   return (
@@ -135,6 +160,7 @@ function parseModelId(id) {
     lower.startsWith("veo")
   )
     provider = "Google";
+  else if (lower.startsWith("magi")) provider = "Sand AI";
 
   const label = (id || "")
     // Version hyphen between two digits → decimal point (4-8 → 4.8, 3-5 → 3.5).
@@ -142,6 +168,7 @@ function parseModelId(id) {
     .replace(/-/g, " ")
     .replace(/\b\w/g, (c) => c.toUpperCase())
     .replace(/Gpt/g, "GPT")
+    .replace(/\bMagi\b/g, "MAGI")
     .replace(/\bO3\b/gi, "O3")
     .replace(/\bO4\b/gi, "O4")
     .replace(/\bpreview\b/gi, "")
@@ -149,6 +176,29 @@ function parseModelId(id) {
     .trim();
 
   return { value: id, label: label || id, provider };
+}
+
+// Outside the page component: a component made on every render remounts its
+// children, which drops the focus and the open tab on each edit.
+function PageShell({ children }) {
+  return (
+    <div className="min-h-full bg-gradient-to-b from-muted/40 to-transparent">
+      <div className="w-full p-6 sm:p-8">
+        <div className="mb-6 flex items-start gap-4">
+          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary/20 to-primary/5 ring-1 ring-primary/10">
+            <Sparkles className="h-5 w-5 text-primary" />
+          </div>
+          <div className="min-w-0">
+            <h1 className="text-2xl font-semibold tracking-tight">AIFlow Settings</h1>
+            <p className="mt-0.5 text-sm text-muted-foreground">
+              Manage how each AI feature answers: its system prompt, model and reasoning level. Changes apply instantly, no redeploy.
+            </p>
+          </div>
+        </div>
+        {children}
+      </div>
+    </div>
+  );
 }
 
 export default function AIFlowSettings() {
@@ -160,7 +210,7 @@ export default function AIFlowSettings() {
   const [loadError, setLoadError] = useState(null); // { type, message }
 
   // Per-module editable state, keyed by moduleId.
-  const [drafts, setDrafts] = useState({}); // { [moduleId]: { systemPrompt, model } }
+  const [drafts, setDrafts] = useState({}); // { [moduleId]: { systemPrompt, model, reasoningEffort } }
   const [saving, setSaving] = useState({}); // { [moduleId]: boolean }
   const [status, setStatus] = useState({}); // { [moduleId]: { type, message } }
 
@@ -177,6 +227,7 @@ export default function AIFlowSettings() {
   const seedDraft = (module) => ({
     systemPrompt: module?.systemPrompt ?? "",
     model: module?.defaults?.[module?.feature] ?? "",
+    reasoningEffort: module?.reasoningEffort ?? null,
   });
 
   useEffect(() => {
@@ -266,8 +317,12 @@ export default function AIFlowSettings() {
 
     try {
       const payload = { moduleId, systemPrompt: draft.systemPrompt };
-      if (module.feature) {
+      // No model chosen yet: leave it out, the module keeps following the default.
+      if (module.feature && draft.model) {
         payload.defaults = { [module.feature]: draft.model };
+      }
+      if (module.reasoningEfforts) {
+        payload.reasoningEffort = draft.reasoningEffort;
       }
 
       const res = await client.admin.updateConfig(payload);
@@ -299,27 +354,6 @@ export default function AIFlowSettings() {
       setSaving((prev) => ({ ...prev, [moduleId]: false }));
     }
   };
-
-  // ---- shared page shell ---------------------------------------------------
-
-  const PageShell = ({ children }) => (
-    <div className="min-h-full bg-gradient-to-b from-muted/40 to-transparent">
-      <div className="w-full p-6 sm:p-8">
-        <div className="mb-6 flex items-start gap-4">
-          <div className="flex h-11 w-11 shrink-0 items-center justify-center rounded-xl bg-gradient-to-br from-primary/20 to-primary/5 ring-1 ring-primary/10">
-            <Sparkles className="h-5 w-5 text-primary" />
-          </div>
-          <div className="min-w-0">
-            <h1 className="text-2xl font-semibold tracking-tight">AIFlow Settings</h1>
-            <p className="mt-0.5 text-sm text-muted-foreground">
-              Manage the system prompt and default model for each AI feature — changes apply instantly, no redeploy.
-            </p>
-          </div>
-        </div>
-        {children}
-      </div>
-    </div>
-  );
 
   // ---- render states -------------------------------------------------------
 
@@ -396,6 +430,7 @@ export default function AIFlowSettings() {
     const singleModel = models.length <= 1;
     const currentOffList = draft.model && !models.includes(draft.model);
     const promptLen = (draft.systemPrompt || "").length;
+    const reasoning = reasoningOf(module, draft.model);
 
     return (
       <Card className="overflow-hidden shadow-sm">
@@ -458,7 +493,17 @@ export default function AIFlowSettings() {
                 <>
                   <Select
                     value={draft.model || undefined}
-                    onValueChange={(v) => updateDraft(moduleId, { model: v })}
+                    onValueChange={(v) =>
+                      updateDraft(moduleId, {
+                        model: v,
+                        // Back to the default when the new model lacks the level.
+                        reasoningEffort: reasoningOf(module, v)?.levels.includes(
+                          draft.reasoningEffort
+                        )
+                          ? draft.reasoningEffort
+                          : null,
+                      })
+                    }
                     disabled={isSaving || singleModel}
                   >
                     <SelectTrigger id={`model-${moduleId}`} className="w-full">
@@ -502,6 +547,43 @@ export default function AIFlowSettings() {
                   Only one model is available for this feature.
                 </p>
               )}
+            </div>
+          )}
+
+          {reasoning && (
+            <div className="space-y-2">
+              <Label htmlFor={`reasoning-${moduleId}`} className="text-sm font-medium">
+                Reasoning level
+              </Label>
+              <Select
+                value={draft.reasoningEffort ?? REASONING_DEFAULT}
+                onValueChange={(v) =>
+                  updateDraft(moduleId, {
+                    reasoningEffort: v === REASONING_DEFAULT ? null : v,
+                  })
+                }
+                disabled={isSaving}
+              >
+                <SelectTrigger id={`reasoning-${moduleId}`} className="w-full">
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={REASONING_DEFAULT}>
+                    {reasoning.default
+                      ? `Default (${reasoningLabel(reasoning.default)})`
+                      : "Default (set by the model)"}
+                  </SelectItem>
+                  {reasoning.levels.map((level) => (
+                    <SelectItem key={level} value={level}>
+                      {reasoningLabel(level)}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+              <p className="text-xs text-muted-foreground">
+                How long the model thinks before it answers. Higher levels handle hard
+                questions better, but take longer and cost more.
+              </p>
             </div>
           )}
         </CardContent>
