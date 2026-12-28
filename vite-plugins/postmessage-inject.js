@@ -398,12 +398,10 @@ export function postMessageInject() {
                 };
 
                 (function interceptHMR() {
-                  const OriginalWS = window.WebSocket;
-
-                  window.WebSocket = function (url, protocols) {
-                    const ws = protocols
-                      ? new OriginalWS(url, protocols)
-                      : new OriginalWS(url);
+                  const hookSocket = (target, args, newTarget) => {
+                    const ws = Reflect.construct(target, args, newTarget);
+                    // The app's own sockets are left alone: their messages are not Vite's.
+                    if (args[1] !== "vite-hmr") return ws;
 
                     ws.addEventListener("message", (ev) => {
                       try {
@@ -458,6 +456,7 @@ export function postMessageInject() {
 
                     return ws;
                   };
+                  window.WebSocket = new Proxy(window.WebSocket, { construct: hookSocket });
                 })();
 
               })();

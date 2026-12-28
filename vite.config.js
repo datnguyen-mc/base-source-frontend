@@ -5,6 +5,8 @@ import { babelTransformPlugin } from './vite-plugins/babel-transform-plugin.js';
 import { visualEditPlugin } from './vite-plugins/visual-edit-plugin.js';
 import { errorOverlayPlugin } from './vite-plugins/error-overlay-plugin.js'
 import { postMessageInject } from "./vite-plugins/postmessage-inject.js";
+import { previewConnectionPlugin } from "./vite-plugins/preview-connection-plugin.js";
+import { previewLoadPlugin } from "./vite-plugins/preview-load-plugin.js";
 import { seoPlugin } from "./vite-plugins/seo-plugin.js";
 import { loadingPlugin } from "./vite-plugins/loading-plugin.js";
 import { precompressPlugin } from "./vite-plugins/precompress-plugin.js";
@@ -32,6 +34,8 @@ export default defineConfig(({ mode, isSsrBuild }) => {
           visualEditPlugin(),
           errorOverlayPlugin(),
           postMessageInject(),
+          previewConnectionPlugin(),
+          previewLoadPlugin(),
           {
             name: 'iframe-hmr',
             configureServer(server) {
