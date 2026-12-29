@@ -97,11 +97,37 @@ CSS…; not HTML), which the server sends as they are instead of compressing eac
 | SEO data (`entities`) | Rows read by `src/seo.routes.js` | 60 s (missing rows 10 s) |
 | `sitemap.xml` | Built sitemap | 10 min |
 | `/assets/*` | Hashed JS / CSS, gzip / brotli | 1 year, `immutable` |
+| `/_push/*` | The push worker and manifest | Not kept (`no-cache`) |
 
 ```bash
 VITE_APP_ENV=production SITE_URL=https://example.com npm run build:ssg
 VITE_APP_ENV=production npm run build:ssr && PORT=5173 npm run start:ssr
 ```
+
+---
+
+## Notifications while the app is closed (`vibex.push`)
+
+The platform sends them (a trigger's `push` action, to users of the app); `public/_push/sw.js` shows
+them. `vibex.push` in `src/sdk/index.js` asks for the permission, registers the browser for the
+signed-in user, and releases it on sign-out.
+
+```js
+await vibex.push.state();   // 'on' | 'off' | 'denied' | 'preview' | 'install' | 'unsupported'
+await vibex.push.enable();  // first thing in a click handler: the browser asks → the new state
+await vibex.push.disable();
+```
+
+- `'preview'`: `npm run dev` or a framed page. It works in the published app only.
+- `'install'`: iPhone / iPad in a browser tab. It works once the user adds the app to the Home Screen
+  (iOS 16.4 or later). Before iOS 26 that takes a manifest with `display: standalone`:
+  `vite-plugins/push-plugin.js` links one, unless the app has its own.
+- A `vibex:push-change` window event follows every change.
+- `await vibex.push.ready()` is the worker's registration: `registration.showNotification(title, { body,
+  tag, data: { url } })` shows a notification from the page itself, also on phones.
+
+`public/_push/` is shared infrastructure, the same in every app. Its worker has a path of its own, so an
+app may still have another worker (TalkFlow's at `/`). It must be served with `Cache-Control: no-cache`.
 
 ---
 

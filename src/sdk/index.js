@@ -478,7 +478,9 @@ function createHttp(cfg) {
         }
       }
 
-      if (typeof window !== "undefined" && currentToken && !isAuthCall) {
+      // `background`: a call the user did not ask for (vibex.push) never signs them out;
+      // the next call of the app does, when the session is really over.
+      if (typeof window !== "undefined" && currentToken && !isAuthCall && !init.background) {
         try {
           localStorage.removeItem(storageKey);
           localStorage.removeItem("refresh_token");
@@ -510,6 +512,7 @@ function createHttp(cfg) {
     // A working session again → allow redirectToLogin one in-place reload next time
     if (typeof window !== "undefined" && /(^|\/)auth\/(login|register|me|refresh)$/.test(path)) {
       try { sessionStorage.removeItem(LOGIN_RELOAD_KEY); } catch { }
+      cfg._session?.onSignedIn?.();
     }
 
     return looksJson ? data : text;
@@ -1060,12 +1063,16 @@ function createAuth(http, cfg) {
                 } catch {
                   // storage unavailable
                 }
-                await http.request("auth/logout", {
-                  method: "POST",
-                  headers: { "Content-Type": "application/json" },
-                  // The refresh token is revoked too.
-                  body: JSON.stringify(refreshToken ? { refreshToken } : {}),
-                });
+                await Promise.allSettled([
+                  http.request("auth/logout", {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    // The refresh token is revoked too.
+                    body: JSON.stringify(refreshToken ? { refreshToken } : {}),
+                  }),
+                  // This user's notifications must not reach whoever uses the browser next.
+                  cfg._push?.signOut(),
+                ]);
               } catch (_) {
                 // ignore — proceed to clear local session regardless
               }
@@ -1772,6 +1779,267 @@ function createApi(cfg, refreshSession) {
   };
 }
 
+// ================== push notifications ==================
+// `vibex.push`: notifications that reach this browser while the app is closed.
+// The platform sends them (a trigger's `push` action) to users of the app;
+// public/_push/sw.js shows them. This part asks for the permission, registers
+// the browser for the signed-in user and keeps that right: on every sign-in and
+// sign-out, once a day, and when the platform's key changes.
+//
+//   await vibex.push.state()    'on' | 'off' | 'denied' | 'preview' | 'install' | 'unsupported'
+//   await vibex.push.enable()   asks for the permission: call it first thing in a click → new state
+//   await vibex.push.disable()  → new state
+//   await vibex.push.ready()    the worker's registration, to show a notification from the page
+//                               itself (`registration.showNotification`), or null
+//
+// 'preview': the editor's preview; it works once the app is published.
+// 'install': iPhone / iPad: it works after the user adds the app to the Home Screen.
+// A `vibex:push-change` window event follows every change.
+const PUSH_WORKER = "/_push/sw.js";
+const PUSH_SCOPE = "/_push/";
+// '0' once the user switched notifications off; a granted permission counts as on otherwise.
+const PUSH_SWITCH_KEY = "notify:enabled";
+// What the server was last told: { user, endpoint, at }.
+const PUSH_SAVED_KEY = "vibex:push";
+const PUSH_SAVED_MS = 24 * 60 * 60 * 1000;
+
+function pushStorage(key, value) {
+  try {
+    if (value === undefined) return localStorage.getItem(key);
+    if (value === null) localStorage.removeItem(key);
+    else localStorage.setItem(key, value);
+  } catch {
+    // storage unavailable
+  }
+  return null;
+}
+
+// The signed-in user's id, from the token the calls are made with.
+function signedInUserId() {
+  try {
+    const claims = localStorage.getItem("access_token").split(".")[1];
+    const { userId } = JSON.parse(atob(claims.replace(/-/g, "+").replace(/_/g, "/")));
+    return userId ? String(userId) : null;
+  } catch {
+    return null;
+  }
+}
+
+const isAppleTouch = () =>
+  /iPhone|iPad|iPod/.test(navigator.userAgent) ||
+  // An iPad says it is a Mac.
+  (/Macintosh/.test(navigator.userAgent) && navigator.maxTouchPoints > 1);
+const isPhoneOrTablet = () =>
+  isAppleTouch() || /Android/.test(navigator.userAgent) || !!navigator.userAgentData?.mobile;
+
+// Safari has web push from iOS 16.4 on, and only for a site opened from the Home Screen.
+function needsHomeScreen() {
+  if (!isAppleTouch() || navigator.standalone) return false;
+  const versions = [/Version\/(\d+)\.(\d+)/, / OS (\d+)_(\d+)/]
+    .map((pattern) => navigator.userAgent.match(pattern))
+    .filter(Boolean)
+    .map(([, major, minor]) => Number(major) + Number(minor) / 100);
+  return Math.max(0, ...versions) >= 16.04;
+}
+
+const pushKeyOf = (subscription) => {
+  const key = subscription.options?.applicationServerKey;
+  if (!key) return null;
+  return btoa(String.fromCharCode(...new Uint8Array(key)))
+    .replace(/\+/g, "-")
+    .replace(/\//g, "_")
+    .replace(/=+$/, "");
+};
+
+const settledWithin = (promise, ms) =>
+  Promise.race([promise, new Promise((resolve) => setTimeout(resolve, ms))]);
+
+let pushStarted = false;
+
+function createPush(http) {
+  const canPush = () =>
+    typeof window !== "undefined" &&
+    "Notification" in window &&
+    "PushManager" in window &&
+    "serviceWorker" in navigator;
+  // A framed page cannot ask, and the preview's address is not the app's.
+  const isPreview = () => window.self !== window.top || import.meta.env.DEV;
+  let workerMissing = false;
+
+  const stateNow = () => {
+    if (typeof window === "undefined") return "unsupported";
+    if (isPreview()) return "preview";
+    if (!canPush() || workerMissing) return needsHomeScreen() ? "install" : "unsupported";
+    const { permission } = window.Notification;
+    if (permission === "denied") return "denied";
+    return permission === "granted" && pushStorage(PUSH_SWITCH_KEY) !== "0" ? "on" : "off";
+  };
+
+  const changed = () => {
+    const state = stateNow();
+    window.dispatchEvent(new CustomEvent("vibex:push-change", { detail: { state } }));
+    return state;
+  };
+
+  // One change at a time: a sign-out must not run into a registration under way.
+  let last = Promise.resolve();
+  const inTurn = (task) => {
+    last = last.then(task).catch((err) => {
+      console.warn("[vibexClient SDK] push:", err?.message || err);
+    });
+    return last;
+  };
+
+  const call = async (action, body) => {
+    const res = await http.request(`integrations/Core/${action}`, {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(body),
+      background: true,
+    });
+    if (res === undefined) throw new Error("no answer from the server");
+    return res?.data?.data ?? res?.data ?? res;
+  };
+
+  /** The push worker, registered on first use; null where it cannot run. */
+  const ready = async () => {
+    if (!canPush() || isPreview() || workerMissing) return null;
+    try {
+      const registration = await navigator.serviceWorker.register(PUSH_WORKER, { scope: PUSH_SCOPE });
+      const starting = registration.active ? null : registration.installing || registration.waiting;
+      if (starting) {
+        await new Promise((resolve) => {
+          starting.addEventListener("statechange", () => {
+            if (["activated", "redundant"].includes(starting.state)) resolve();
+          });
+        });
+      }
+      return registration;
+    } catch (err) {
+      console.warn("[vibexClient SDK] push worker:", err?.message || err);
+      workerMissing = true;
+      return null;
+    }
+  };
+
+  // By scope: a browser answers with the worker at "/" when this one is not there,
+  // and that one's subscription is not ours to touch.
+  const subscriptionHere = async () => {
+    const registration = await navigator.serviceWorker.getRegistration(PUSH_SCOPE);
+    if (!registration?.scope.endsWith(PUSH_SCOPE)) return null;
+    return registration.pushManager.getSubscription();
+  };
+
+  /** Stop the pushes to this browser. Without an answer from the server they still stop here. */
+  const release = async () => {
+    pushStorage(PUSH_SAVED_KEY, null);
+    const subscription = await subscriptionHere();
+    if (!subscription) return;
+    await Promise.allSettled([
+      call("PushUnsubscribe", { endpoint: subscription.endpoint }),
+      subscription.unsubscribe(),
+    ]);
+  };
+
+  /** Register this browser for the signed-in user, or release it when it should not get pushes. */
+  const sync = async (force) => {
+    const user = signedInUserId();
+    if (stateNow() !== "on" || !user) return release();
+
+    const registration = await ready();
+    if (!registration) return;
+    let subscription = await registration.pushManager.getSubscription();
+    let saved = null;
+    try {
+      saved = JSON.parse(pushStorage(PUSH_SAVED_KEY));
+    } catch {
+      // unreadable: tell the server again
+    }
+    const known =
+      saved?.user === user &&
+      saved.endpoint === (subscription?.endpoint ?? null) &&
+      Date.now() - saved.at < PUSH_SAVED_MS;
+    if (known && !force) return;
+
+    try {
+      const { publicKey } = await call("PushKey", {});
+      // Null while the platform has web push off.
+      if (publicKey) {
+        const key = subscription && pushKeyOf(subscription);
+        if (key && key !== publicKey) {
+          await subscription.unsubscribe();
+          subscription = null;
+        }
+        subscription ??= await registration.pushManager.subscribe({
+          userVisibleOnly: true,
+          applicationServerKey: publicKey,
+        });
+        await call("PushSubscribe", subscription.toJSON());
+      }
+    } catch (err) {
+      // No answer, a rate limit, a server error: tried again on the next page. An answer that
+      // stays the same (a platform or a push service without web push): tomorrow, as below.
+      const final = err?.status >= 400 && err.status < 500 && ![401, 429].includes(err.status);
+      if (!final) throw err;
+      console.warn("[vibexClient SDK] push not available:", err.message);
+    }
+    pushStorage(
+      PUSH_SAVED_KEY,
+      JSON.stringify({ user, endpoint: subscription?.endpoint ?? null, at: Date.now() })
+    );
+    // Browsers look for a new worker by themselves only when a push arrives.
+    registration.update().catch(() => {});
+  };
+
+  /** Soon, not now: called while the app starts and right after a sign-in. */
+  let timer;
+  const check = () => {
+    if (!canPush() || isPreview()) return;
+    clearTimeout(timer);
+    timer = setTimeout(() => inTurn(() => sync(false)), 1500);
+  };
+
+  if (!pushStarted && canPush() && !isPreview()) {
+    pushStarted = true;
+    // Phones and tablets can show a notification of the page itself only through a worker.
+    if (isPhoneOrTablet()) setTimeout(ready, 1500);
+    check();
+    navigator.permissions
+      ?.query({ name: "notifications" })
+      .then((status) => {
+        status.onchange = () => {
+          changed();
+          check();
+        };
+      })
+      .catch(() => {});
+  }
+
+  return {
+    check,
+    signOut: () => (canPush() && !isPreview() ? settledWithin(inTurn(release), 3000) : undefined),
+    api: {
+      state: async () => stateNow(),
+      enable: async () => {
+        if (!["on", "off", "denied"].includes(stateNow())) return stateNow();
+        // First of all: Safari and Firefox do not ask once the click is over.
+        const permission = await window.Notification.requestPermission();
+        if (permission === "granted") {
+          pushStorage(PUSH_SWITCH_KEY, "1");
+          await settledWithin(inTurn(() => sync(true)), 10000);
+        }
+        return changed();
+      },
+      disable: async () => {
+        pushStorage(PUSH_SWITCH_KEY, "0");
+        if (canPush() && !isPreview()) await settledWithin(inTurn(release), 5000);
+        return changed();
+      },
+      ready,
+    },
+  };
+}
+
 export function createClient(config) {
   if (!config?.serverUrl) throw new Error("serverUrl is required");
 
@@ -1791,6 +2059,8 @@ export function createClient(config) {
   const guest = createGuest(httpFunctions);
   guestHooks.cached = guest.cached;
   guestHooks.getToken = guest.getToken;
+  const push = createPush(http);
+  session.onSignedIn = push.check;
 
   let authServerUrl = config.serverUrl;
   if (authServerUrl.includes('/entities')) {
@@ -1819,7 +2089,10 @@ export function createClient(config) {
     auth: createAuth(http, {
       ...config,
       authServerUrl: config.authServerUrl || authServerUrl,
+      _push: push,
     }),
+    // Notifications of this browser, also while the app is closed (see createPush).
+    push: push.api,
     setToken: (t) => {
       http.setToken(t, true);
       httpAuth.setToken(t, true);

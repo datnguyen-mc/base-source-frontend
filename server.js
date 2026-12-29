@@ -166,10 +166,11 @@ if (isProduction) {
       brotli: true,
       gzip: true,
       setHeaders: (res, pathname) => {
-        res.setHeader(
-          'Cache-Control',
-          pathname.startsWith('/assets/') ? 'public, max-age=31536000, immutable' : 'public, max-age=3600',
-        );
+        let cacheControl = 'public, max-age=3600';
+        if (pathname.startsWith('/assets/')) cacheControl = 'public, max-age=31536000, immutable';
+        // The push worker: an old copy kept by a CDN would keep browsers on it.
+        else if (pathname.startsWith('/_push/')) cacheControl = 'no-cache';
+        res.setHeader('Cache-Control', cacheControl);
       },
     }),
   );
