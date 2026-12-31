@@ -165,6 +165,8 @@ function parseModelId(id) {
   else if (lower.startsWith("magi")) provider = "Sand AI";
   else if (lower.startsWith("minimax")) provider = "MiniMax";
   else if (lower.startsWith("kandinsky")) provider = "Kandinsky Lab";
+  else if (lower.startsWith("hunyuan")) provider = "Tencent";
+  else if (lower.startsWith("mova")) provider = "OpenMOSS";
 
   const label = (id || "")
     // Version hyphen between two digits → decimal point (4-8 → 4.8, 3-5 → 3.5).
@@ -174,6 +176,7 @@ function parseModelId(id) {
     .replace(/Gpt/g, "GPT")
     .replace(/\bMagi\b/g, "MAGI")
     .replace(/\bMinimax\b/g, "MiniMax")
+    .replace(/\bMova\b/g, "MOVA")
     .replace(/\bO3\b/gi, "O3")
     .replace(/\bO4\b/gi, "O4")
     .replace(/\bpreview\b/gi, "")
